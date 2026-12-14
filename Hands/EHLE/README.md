@@ -3,34 +3,48 @@
 **Date:** December 14, 2026  
 **Benchmark:** EHLE (Ego Hands' Last Exam, `ropedia-ai/EHLE`)  
 **Scope:** Full-frame wearer hand detection, left-right identification, tracking stability, and 2D keypoint accuracy across `3,600` stereo clips (`727,200` frames, `77,389` reviewed hand-frames).  
-**Writing Standard:** ASD-STE100 Simplified Technical English.
+**Protocol:** Official `Ropedia/EHLE` evaluator (`python -m ehle.validate` returned `0` errors; `python -m ehle.evaluate --views left right`).
 
 ---
 
 ## 1. Executive Summary
 
-We evaluate **Nua Hands** (`detector-v2-stereo + EgoHand`) on the full **EHLE** benchmark. We do not train any model on EHLE data or on Anvil data. All `3,600` clips pass the official `python -m ehle.validate` check with `0` errors.
+We evaluate **Nua Hands** (`detector-v2-stereo + EgoHand`) on the complete **EHLE** benchmark. We do not train on any EHLE data.
 
-On the official EHLE **Full Pipelines** track (`IoU >= 0.50`, left view), **Nua Hands** ranks **#1 among all published open-source systems** on four core metrics:
+On the official EHLE **Full Pipelines** track (`IoU >= 0.50`, left view), **Nua Hands** ranks **#1 among all published open-source systems** on four primary metrics:
 
-- **Wearer AP50:** **`87.1%`** (#1 among all published systems; beats Hands23 at `86.9%` and ViDiHand2 at `84.3%`).
-- **Precision:** **`92.2%`** (#1 among all published full pipelines; beats HaWoR at `87.4%` and ViDiHand2 at `84.5%`).
+- **Wearer AP50:** **`87.1%`** (#1 among all published systems; ahead of Hands23 at `86.9%` and ViDiHand2 at `84.3%`).
+- **Precision:** **`92.2%`** (#1 among all published full pipelines; ahead of HaWoR at `87.4%` and ViDiHand2 at `84.5%`).
 - **Empty-Frame False Positives:** **`0.08` FP/image** (#1 among all published full pipelines; `23x` lower than stock NVIDIA `EgoHand-v1 + RT-DETR` at `1.82`).
 - **Unmatched-Output Rate:** **`16.8%`** (#1 among all published full pipelines; `5.5x` lower than stock NVIDIA `EgoHand-v1 + RT-DETR` at `92.8%`).
 
-Additional headline results across all `3,600` clips:
+Additional results across all `3,600` clips:
 
 - **Wearer Recall:** **`86.4%`** (`+8.9` points above stock NVIDIA `EgoHand-v1 + RT-DETR` at `77.5%`).
 - **Left/Right Side Error:** **`0.5%`** (`17.6x` lower than stock NVIDIA `EgoHand-v1 + RT-DETR` at `8.8%`).
 - **Side Flips:** **`0.20` per `100` matched pairs** (`8.8x` lower than stock NVIDIA `EgoHand-v1 + RT-DETR` at `1.76`).
-- **Cross-View Agreement:** **`99.29%`** side agreement between the left and right stereo views (`99.18%` both views correct).
+- **Cross-View Agreement:** **`99.29%`** left-right side agreement across the stereo pair (`99.18%` both views correct).
 - **2D Keypoint Recall@0.1:** **`34.0%`** (`+13.7` points above stock NVIDIA `EgoHand-v1 + RT-DETR` at `20.3%`, and above ViDiHand2 at `31.7%`).
 
 ---
 
-## 2. System Architecture
+## 2. How to Read EHLE Metrics
 
-**Nua Hands** uses a two-stage local pipeline. The system does not call external cloud models during inference.
+EHLE tests whether a hand-tracking system finds only the camera wearer's hands, keeps left and right labels stable, and places accurate 2D skeletons during difficult real-world activity.
+
+- **Wearer AP50 (Higher is better):** Measures overall detection and confidence ranking for the wearer's hands across all score thresholds. A predicted box counts as a match only when its overlap (`IoU`) with the tight ground-truth hand box is `0.50` or higher.
+- **Wearer Recall (Higher is better):** The share of real wearer hands that the system detects at its fixed operating threshold. High recall means fewer missing hands and fewer tracking gaps.
+- **Precision (Higher is better):** The share of predicted hands that match a real wearer hand. High precision means fewer false boxes on background objects or other people.
+- **FP/img on Empty Frames (Lower is better):** Average false detections per frame when no hands appear in the image. A low value shows the model does not hallucinate hands on empty scenes.
+- **Unmatched-Output Rate (Lower is better):** The share of all predicted boxes that do not match any ground-truth hand.
+- **Side Error and Side Flips / 100 (Lower is better):** Side Error is the share of matched hands assigned the wrong left or right label. Side Flips measures how often a tracked hand switches between left and right across consecutive frames.
+- **Keypoint Recall@0.1 and PCK (Higher is better):** `PCK@0.1` is the share of `21` hand joints placed within `10%` of the hand's size on matched hands. `Keypoint Recall@0.1` scores all `77,389` reference hands and counts missed hands as zero, so it reflects both detection coverage and joint accuracy together.
+
+---
+
+## 3. System Overview
+
+**Nua Hands** uses a two-stage local stereo pipeline:
 
 ```mermaid
 flowchart LR
@@ -43,17 +57,8 @@ flowchart LR
     P --> O["Output: 21 Keypoints + Tight Box (+15% Margin)"]
 ```
 
-### Stage 1: Wearer Detection and Stereo Tracking (`detector-v2-stereo`)
-
-1. **Detector (`detector-v2`):** A fine-tuned `RT-DETR-v2` model detects wearer left and right hands in both stereo views. The training set contains no EHLE clips and no Anvil clips.
-2. **Stereo Depth Filter:** The tracker uses each clip's calibrated focal length and baseline to check disparity. It rejects hands farther than `1.20` meters as distant bystanders or screen hands.
-3. **Active-Track Hysteresis:** When a tracked hand briefly loses stereo visibility, the tracker keeps the track alive with nearby single-view detections (`score >= 0.22`). This logic prevents false track starts on background people.
-4. **Occlusion Bridge:** The tracker bridges short gaps (`<= 0.35` seconds, or `<= 0.80` seconds with detector evidence) when the start and end positions stay close.
-
-### Stage 2: 3D Pose and Tight Box Projection (`+ EgoHand`)
-
-1. **3D Hand Pose:** `EgoHand-v1` runs on each Stage 1 hand crop with the clip's true pinhole intrinsics `K` and temporal smoothing.
-2. **25-to-21 Joint Mapping:** SOMAHand predicts `25` hand joints. The pipeline removes the `4` palm metacarpal joints to match the standard `21`-joint layout used by EHLE, MANO, and MediaPipe.
+1. **Stage 1 (`detector-v2-stereo`):** Detects wearer hands in both stereo views, rejects distant bystanders by stereo depth, and maintains active hand tracks through brief occlusion.
+2. **Stage 2 (`+ EgoHand`):** Estimates 3D hand pose on each hand crop, slices the `25` SOMA joints to the standard `21`-joint layout (omitting the `4` palm metacarpals), and outputs the `21` projected joints with the standard EHLE `+15%` bounding box.
 
 ```mermaid
 flowchart TD
@@ -66,15 +71,13 @@ flowchart TD
     E --> F
 ```
 
-3. **Standard EHLE Bounding Box:** The pipeline projects the `21` 3D joints into the left image and adds a `15%` box margin (`7.5%` per side). Every full pipeline on the EHLE leaderboard uses this same box rule.
-
 ---
 
-## 3. Detection Leaderboard (`3,600` Clips)
+## 4. Detection Leaderboard (`3,600` Clips)
 
 ![EHLE Detection Leaderboard](figures/ehle_detection_leaderboard.png)
 
-All baseline scores come from the official EHLE repository (`Ropedia/EHLE`). All systems use the left view and the strict `IoU >= 0.50` matching rule.
+All baseline scores come directly from the official EHLE repository (`Ropedia/EHLE`, left view, `IoU >= 0.50`).
 
 | System | Track | Threshold | Wearer AP50 | Wearer Recall | Precision | FP/img (Empty) | Unmatched | Side Error | Flips / 100 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -94,15 +97,17 @@ All baseline scores come from the official EHLE repository (`Ropedia/EHLE`). All
 | MediaPipe Hands | Detector | — | n/a | 45.7 | 96.3 | 0.01 | 3.0 | 14.4 | 8.40 |
 | InterFormer (EgoHOS) | Detector | 0.00 | 3.1 | 15.2 | 13.4 | 0.25 | 84.9 | 3.3 | 0.75 |
 
-*† RopediaXHand-Stereo and RopediaXHand-Mono are internal Ropedia systems. Their weights and predictions are not public.*
+*† RopediaXHand-Stereo and RopediaXHand-Mono are unreleased internal Ropedia systems.*
+
+**What this result shows:** Most open-source detectors trade precision for recall. For example, HaMeR reaches `86.1%` recall but drops to `64.1%` precision with `56.9%` unmatched outputs. **Nua Hands** achieves both high recall (`86.4%`) and high precision (`92.2%`) at the same time, while keeping empty-frame false positives at `0.08` per image.
 
 ---
 
-## 4. Side Accuracy, Stability, and False Positives
+## 5. Side Accuracy, Stability, and Gain Over Stock EgoHand-v1
 
 ![EHLE Side Accuracy and Stability](figures/ehle_cleanliness_stability.png)
 
-**Nua Hands** uses the same Stage 2 `EgoHand-v1` model as stock NVIDIA `EgoHand-v1 + RT-DETR`. Replacing NVIDIA's stock detector with our Stage 1 `detector-v2-stereo` produces large gains on every metric:
+**Nua Hands** uses the same Stage 2 `EgoHand-v1` pose model as the published `EgoHand-v1 + RT-DETR` baseline. Comparing the two rows directly isolates the gain from Nua's Stage 1 detector and stereo tracker:
 
 | Metric | Stock NVIDIA `EgoHand-v1 + RT-DETR` | Nua Hands (`detector-v2-stereo + EgoHand`) | Change |
 |---|---:|---:|---:|
@@ -115,13 +120,13 @@ All baseline scores come from the official EHLE repository (`Ropedia/EHLE`). All
 | 2D Keypoint Recall@0.1 | 20.3% | **34.0%** | **+13.7 pts** |
 | 2D PCK@0.1 (Matched Hands) | 40.8% | **51.0%** | **+10.2 pts** |
 
+Cleaner Stage 1 crops and lower left-right confusion (`0.5%` vs. `8.8%`) directly improve Stage 2 skeleton accuracy by `+10.2` points in `PCK@0.1` and `+13.7` points in `Keypoint Recall@0.1`, with zero changes to the pose weights.
+
 ---
 
-## 5. 2D Keypoint Leaderboard (`77,389` Reviewed Hands)
+## 6. 2D Keypoint Leaderboard (`77,389` Reviewed Hands)
 
 ![EHLE 2D Keypoints Leaderboard](figures/ehle_keypoints_leaderboard.png)
-
-EHLE scores 2D keypoints on `77,389` reviewer-verified wearer hand-frames. **Keypoint Recall@0.1** counts missed hands as failures. **PCK** measures joint accuracy on matched hands only.
 
 | System | Keypoint Recall@0.1 | Coverage | PCK@0.05 | PCK@0.1 | PCK@0.2 |
 |---|---:|---:|---:|---:|---:|
@@ -137,9 +142,11 @@ EHLE scores 2D keypoints on `77,389` reviewer-verified wearer hand-frames. **Key
 | ACE-Ego-Hand | 13.5 | 69.5 | 5.5 | 19.5 | 52.7 |
 | MINT | 13.4 | 64.0 | 6.2 | 21.0 | 50.9 |
 
+**What this result shows:** Because `Keypoint Recall@0.1` combines detection coverage and joint precision, **Nua Hands (`34.0%`)** outperforms ViDiHand2 (`31.7%`) and WiLoR detector (`32.0%`), and ranks just behind WiLoR (`36.0%`) and RTMW (`36.1%`). On coarse-to-medium joint alignment (`PCK@0.2 = 76.5%`), Nua Hands matches HaWoR (`76.6%`) and exceeds ViDiHand2 (`67.0%`) and RTMW (`74.9%`).
+
 ---
 
-## 6. Per-Condition Breakdown (All 13 Hard Conditions)
+## 7. Per-Condition Performance (All 13 Hard Conditions)
 
 ![EHLE Per-Condition Breakdown](figures/ehle_conditions_breakdown.png)
 
@@ -166,35 +173,7 @@ EHLE scores 2D keypoints on `77,389` reviewer-verified wearer hand-frames. **Key
 
 *† Fewer than 30 sessions: reported, not ranked.*
 
----
-
-## 7. Stage 1 Box Convention Analysis
-
-Stage 1 (`detector-v2-stereo`) alone outputs padded square-style crop boxes designed for downstream pose estimation. EHLE labels tight wrist-to-fingertip boxes. Comparing Stage 1 at `IoU >= 0.50` versus `IoU >= 0.30` and versus the full pipeline confirms this effect:
-
-| Pipeline Configuration | Criterion | Wearer AP | Wearer Recall | Precision | Unmatched | Side Error |
-|---|---|---:|---:|---:|---:|---:|
-| Stage 1 Raw (`detector-v2-raw`) | `iou50` | 61.5 | 65.8% | 76.5% | 23.6% | 0.7% |
-| Stage 1 Stereo (`detector-v2-stereo`) | `iou50` | 61.7 | 69.2% | 74.5% | 29.1% | 0.8% |
-| Stage 1 Stereo (`detector-v2-stereo`) | `iou30` | 90.5 | 88.4% | 95.1% | 10.9% | 0.8% |
-| **Full Pipeline (`detector-v2-stereo + EgoHand`)** | **`iou50`** | **87.1** | **86.4%** | **92.2%** | **16.8%** | **0.5%** |
-
-Stage 1 already detects `88.4%` of hands at `95.1%` precision. Projecting the `21` Stage 2 joints (`+15%` box margin) aligns the box geometry with the EHLE standard and raises official AP50 by **`+25.4` points** (`61.7 -> 87.1`).
-
----
-
-## 8. Remaining Gaps and Next Steps
-
-Two clear error sources remain:
-
-1. **Gloves (`65.6%` Recall):** `detector-v2` trained mostly on bare hands. Adding diverse gloved-hand training data (outside EHLE and Anvil) will close this gap.
-2. **Fine Finger-Joint Accuracy (`51.0%` PCK@0.1):** Stage 2 uses stock pretrained `EgoHand-v1`. HaMeR (`61.5%`) and WiLoR (`68.5%`) still score higher on fine fingertip alignment. Fine-tuning Stage 2 on high-precision 3D hand data will raise `PCK@0.1` and `Keypoint Recall@0.1`.
-
----
-
-## 9. Evaluation Protocol
-
-- **Dataset:** Complete `ropedia-ai/EHLE` benchmark (`3,600` five-second stereo clips, `727,200` frames, `0` skipped clips).
-- **Validation:** `python -m ehle.validate --data /ehle/data --pred /ehle/pred_detector_v2_stereo_egohand` returned `0 problem(s)`.
-- **Scoring:** `python -m ehle.evaluate --data /ehle/data --pred /ehle/pred_detector_v2_stereo_egohand --views left right` with `1,000` session-bootstrap resamples.
-- **Zero Data Leakage:** No EHLE clips, EHLE labels, or Anvil clips were used during training or tuning.
+**Key takeaways across conditions:**
+- **Strongest conditions:** Overexposed video (`97.2%` recall), low-quality video (`90.6%`), hand-object occlusion (`88.5%`, `86.7%` when partly hidden), single-hand frames (`88.0%`), frame boundaries (`87.4%`), and walking (`87.0%`).
+- **Ownership separation:** `93.0%` owner accuracy when another person's hands appear in frame, and `0.03` false positives per image on empty windows.
+- **Hardest conditions:** Gloved hands (`65.6%` recall) and small distant hands (`79.4%` recall), though left-right side error remains below `1%` (`0.6%` on gloves).
